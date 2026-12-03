@@ -154,6 +154,13 @@ public class AuthenticationManager {
     public static final String USER_SESSION_PERSISTENT_STATE = "USER_SESSION_PERSISTENT_STATE";
 
     /**
+     * Client note on an authentication session (tab) of a root authentication session whose ID is the ID of a user session.
+     * It holds {@code <root ID>:<ID of the user session's user>}. Client notes survive a flow reset. The root ID is part of
+     * the value, so a copy of the note on a tab of another root (restart, KC_RESTART cookie) is ignored.
+     */
+    public static final String BOUND_USER_ID_NOTE = "kc_bound_user_id";
+
+    /**
      * Auth session note on client logout state (when logging out)
      */
     public static final String CLIENT_LOGOUT_STATE = "logout.state.";
@@ -996,6 +1003,58 @@ public class AuthenticationManager {
     public static void removeUserSessionAndRootAuthSession(KeycloakSession session, RealmModel realm, UserSessionModel userSession) {
         session.sessions().removeUserSession(realm, userSession);
         session.authenticationSessions().removeRootAuthenticationSession(realm, userSession.getId());
+    }
+
+    /**
+     * Records the user of the given user session on an authentication session that was created in the root authentication
+     * session sharing the ID of that user session. See {@link #isRootBoundToDifferentUser}.
+     */
+    public static void bindAuthenticationSessionToUser(AuthenticationSessionModel authSession, UserSessionModel userSession) {
+        UserModel user = userSession == null ? null : userSession.getUser();
+        if (user != null) {
+            authSession.setClientNote(BOUND_USER_ID_NOTE, boundUserNoteValue(authSession.getParentSession(), user));
+        }
+    }
+
+    /**
+     * Records the user on the other authentication sessions of the root of the given one. Called when the given
+     * authentication session turns the ID of the root into the ID of a user session: the remaining tabs then belong to
+     * the user of that session.
+     */
+    public static void bindOtherAuthenticationSessionsToUser(AuthenticationSessionModel authSession, UserModel user) {
+        authSession.getParentSession().getAuthenticationSessions().values().stream()
+                .filter(tab -> !tab.getTabId().equals(authSession.getTabId()))
+                .forEach(tab -> tab.setClientNote(BOUND_USER_ID_NOTE, boundUserNoteValue(authSession.getParentSession(), user)));
+    }
+
+    /**
+     * Checks whether a tab of the root authentication session was bound to a user session with the ID of the root.
+     * If there is no such user session any more, the root is a leftover of a removed session and must not be joined
+     * by a new login, because its ID would become the ID of the next user session.
+     */
+    public static boolean isRootBoundToUserSession(RootAuthenticationSessionModel root) {
+        String rootPrefix = boundUserNoteValue(root, null);
+        return root.getAuthenticationSessions().values().stream()
+                .map(tab -> tab.getClientNote(BOUND_USER_ID_NOTE))
+                .anyMatch(note -> note != null && note.startsWith(rootPrefix));
+    }
+
+    /**
+     * Checks whether an authentication session in the root of the given one, including the given one, was bound to a
+     * user session of a different user. If the user session was removed in the meantime, the root is stale and its ID
+     * must not be reused as the ID of a new user session of another user. Authentication sessions without a binding for
+     * this root are ignored, so a copy of the note on a tab of another root has no effect.
+     */
+    public static boolean isRootBoundToDifferentUser(AuthenticationSessionModel authSession, UserModel user) {
+        String expected = boundUserNoteValue(authSession.getParentSession(), user);
+        String rootPrefix = boundUserNoteValue(authSession.getParentSession(), null);
+        return authSession.getParentSession().getAuthenticationSessions().values().stream()
+                .map(tab -> tab.getClientNote(BOUND_USER_ID_NOTE))
+                .anyMatch(note -> note != null && note.startsWith(rootPrefix) && !note.equals(expected));
+    }
+
+    private static String boundUserNoteValue(RootAuthenticationSessionModel root, UserModel user) {
+        return root.getId() + ":" + (user == null ? "" : user.getId());
     }
 
     public static String getRealmCookiePath(RealmModel realm, UriInfo uriInfo) {

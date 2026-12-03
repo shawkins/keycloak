@@ -185,10 +185,21 @@ public abstract class AuthorizationEndpointBase {
         AuthenticationSessionModel authSession;
 
         if (rootAuthSession != null) {
-            authSession = rootAuthSession.createAuthenticationSession(client);
+            // the root may share its ID with a live user session (SSO revisit)
+            UserSessionModel rootUserSession = session.sessions().getUserSession(realm, rootAuthSession.getId());
+            if (rootUserSession == null && AuthenticationManager.isRootBoundToUserSession(rootAuthSession)) {
+                // The user session with the ID of this root was removed (logout of all sessions, user deletion, ...) but
+                // a tab kept the root alive. Joining it would give the ID of the removed session to the next user session.
+                logger.debugf("Sent request to authz endpoint. Root authentication session with ID '%s' is a leftover of a removed user session. Not joining it.", rootAuthSession.getId());
+                authSession = createNewAuthenticationSession(manager, client);
+            } else {
+                authSession = rootAuthSession.createAuthenticationSession(client);
+                // remember whose session it is, in case that session is removed before this tab is used
+                AuthenticationManager.bindAuthenticationSessionToUser(authSession, rootUserSession);
 
-            logger.debugf("Sent request to authz endpoint. Root authentication session with ID '%s' exists. Client is '%s' . Created new authentication session with tab ID: %s",
-                    rootAuthSession.getId(), client.getClientId(), authSession.getTabId());
+                logger.debugf("Sent request to authz endpoint. Root authentication session with ID '%s' exists. Client is '%s' . Created new authentication session with tab ID: %s",
+                        rootAuthSession.getId(), client.getClientId(), authSession.getTabId());
+            }
         } else {
             UserSessionModel userSession = manager.getUserSessionFromAuthenticationCookie(realm);
 
@@ -206,6 +217,7 @@ public abstract class AuthorizationEndpointBase {
                         rootAuthSession = session.authenticationSessions().createRootAuthenticationSession(realm, userSessionId);
                     }
                     authSession = rootAuthSession.createAuthenticationSession(client);
+                    AuthenticationManager.bindAuthenticationSessionToUser(authSession, userSession);
                     // set auth session cookies because they can be missing if recovered from identity cookie
                     manager.setAuthSessionCookie(rootAuthSession.getId());
                     manager.setAuthSessionIdHashCookie(rootAuthSession.getId());

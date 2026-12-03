@@ -590,6 +590,9 @@ public class InfinispanUserSessionProvider implements UserSessionProvider, Sessi
 
         while (itr.hasNext()) {
             UserSessionEntity userSessionEntity = itr.next();
+            if (!offline) {
+                session.authenticationSessions().removeRootAuthenticationSession(realm, userSessionEntity.getId());
+            }
             removeUserSession(userSessionEntity, offline);
         }
     }
@@ -668,6 +671,7 @@ public class InfinispanUserSessionProvider implements UserSessionProvider, Sessi
     protected void onUserRemoved(RealmModel realm, UserModel user) {
         removeUserSessions(realm, user, true);
         removeUserSessions(realm, user, false);
+        session.authenticationSessions().removeRootAuthenticationSessionsByAuthenticatedUser(realm, user, null);
 
         UserSessionPersisterProvider persisterProvider = session.getProvider(UserSessionPersisterProvider.class);
         if (persisterProvider != null) {

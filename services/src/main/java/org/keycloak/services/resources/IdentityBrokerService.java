@@ -342,6 +342,7 @@ public class IdentityBrokerService implements UserAuthenticationIdentityProvider
 
         AuthenticationSessionModel authSession = rootAuthSession.createAuthenticationSession(client);
         authSession.setAuthenticatedUser(userSession.getUser());
+        AuthenticationManager.bindAuthenticationSessionToUser(authSession, userSession);
 
         // Refresh the cookie
         new AuthenticationSessionManager(session).setAuthSessionCookie(userSession.getId());

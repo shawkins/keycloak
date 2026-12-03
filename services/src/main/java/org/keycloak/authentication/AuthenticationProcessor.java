@@ -55,6 +55,7 @@ import org.keycloak.models.UserSessionModel;
 import org.keycloak.models.light.LightweightUserAdapter;
 import org.keycloak.models.utils.AuthenticationFlowResolver;
 import org.keycloak.models.utils.FormMessage;
+import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.protocol.ClientData;
 import org.keycloak.protocol.LoginProtocol;
 import org.keycloak.protocol.LoginProtocol.Error;
@@ -1195,6 +1196,17 @@ public class AuthenticationProcessor {
                     throw new ErrorPageException(session, authSession, Response.Status.BAD_REQUEST, Messages.DIFFERENT_USER_AUTHENTICATED, authenticatedUser.getUsername());
                 }
 
+                // another tab of this root was opened while the ID was the ID of a live user session of a different user.
+                // That session is gone, so the root is stale and its ID must not become the ID of this user's session.
+                if (AuthenticationManager.isRootBoundToDifferentUser(authSession, authenticatedUser)) {
+                    String staleRootId = authSession.getParentSession().getId();
+                    event.error(Errors.DIFFERENT_USER_AUTHENTICATED);
+                    // the error page rolls back the transaction, so the removal has to run independently of it
+                    KeycloakModelUtils.enlistAfterRollback(session, ctx -> ctx.session().authenticationSessions().removeRootAuthenticationSession(ctx.realm(), staleRootId));
+                    AuthenticationManager.expireAuthSessionCookie(session);
+                    throw new ErrorPageException(session, authSession, Response.Status.BAD_REQUEST, Messages.EXPIRED_CODE);
+                }
+
                 UserSessionModel.SessionPersistenceState persistenceState = UserSessionModel.SessionPersistenceState.fromString(authSession.getClientNote(AuthenticationManager.USER_SESSION_PERSISTENT_STATE));
 
                 userSession = new UserSessionManager(session).createUserSession(authSession.getParentSession().getId(), realm, authenticatedUser, username, connection.getRemoteHost(), authSession.getProtocol()
@@ -1210,6 +1222,8 @@ public class AuthenticationProcessor {
             }
             userSession.setState(UserSessionModel.State.LOGGED_IN);
             session.getContext().setUserSession(userSession);
+            // the ID of the root is now the ID of this user's session, so other tabs left in the root belong to this user
+            AuthenticationManager.bindOtherAuthenticationSessionsToUser(authSession, authenticatedUser);
         } else {
             // We have existing userSession even if it wasn't attached to authenticator. Could happen if SSO authentication was ignored (eg. prompt=login) and in some other cases.
             logger.debugf("No SSO login, but found existing userSession with ID '%s' after finished authentication.", userSession.getId());

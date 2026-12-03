@@ -508,6 +508,7 @@ public class PersistentUserSessionProvider implements UserSessionProvider, Sessi
     }
 
     protected void onUserRemoved(RealmModel realm, UserModel user) {
+        session.authenticationSessions().removeRootAuthenticationSessionsByAuthenticatedUser(realm, user, null);
         if (getCache(false) == null) {
             // caching disabled
             userSessionPersister.onUserRemoved(realm, user);
@@ -515,6 +516,7 @@ public class PersistentUserSessionProvider implements UserSessionProvider, Sessi
         }
         var offlineForRemoval = userSessionPersister.findUserSessionsByUserId(realm, user, true);
         var onlineForRemoval = userSessionPersister.findUserSessionsByUserId(realm, user, false);
+        onlineForRemoval.keySet().forEach(userSessionId -> session.authenticationSessions().removeRootAuthenticationSession(realm, userSessionId));
         userSessionPersister.onUserRemoved(realm, user);
         removeCachedUserAndClientSessions(offlineForRemoval, true);
         removeCachedUserAndClientSessions(onlineForRemoval, false);

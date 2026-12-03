@@ -11,6 +11,7 @@ import org.keycloak.connections.infinispan.InfinispanConnectionProvider;
 import org.keycloak.infinispan.util.InfinispanUtils;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserSessionProvider;
 import org.keycloak.models.UserSessionProviderFactory;
@@ -143,8 +144,16 @@ public class RemoteUserSessionProviderFactory implements UserSessionProviderFact
     }
 
     private void onUserRemoved(UserModel.UserRemovedEvent event) {
-        event.getKeycloakSession().getProvider(UserSessionProvider.class, getId()).removeUserSessions(event.getRealm(), event.getUser());
-        event.getKeycloakSession().getProvider(UserSessionPersisterProvider.class).onUserRemoved(event.getRealm(), event.getUser());
+        KeycloakSession session = event.getKeycloakSession();
+        RealmModel realm = event.getRealm();
+        UserModel user = event.getUser();
+        UserSessionProvider provider = session.getProvider(UserSessionProvider.class, getId());
+        provider.getUserSessionsStream(realm, user).forEach(userSession -> {
+            session.authenticationSessions().removeRootAuthenticationSession(realm, userSession.getId());
+        });
+        provider.removeUserSessions(realm, user);
+        session.authenticationSessions().removeRootAuthenticationSessionsByAuthenticatedUser(realm, user, null);
+        session.getProvider(UserSessionPersisterProvider.class).onUserRemoved(realm, user);
     }
 
     private void lazyInit(KeycloakSession session) {

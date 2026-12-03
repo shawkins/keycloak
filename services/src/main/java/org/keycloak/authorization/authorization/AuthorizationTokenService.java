@@ -364,6 +364,7 @@ public class AuthorizationTokenService {
             AuthenticationSessionModel authSession = rootAuthSession.createAuthenticationSession(targetClient);
 
             authSession.setAuthenticatedUser(userSessionModel.getUser());
+            AuthenticationManager.bindAuthenticationSessionToUser(authSession, userSessionModel);
             authSession.setProtocol(OIDCLoginProtocol.LOGIN_PROTOCOL);
             authSession.setClientNote(OIDCLoginProtocol.ISSUER, Urls.realmIssuer(keycloakSession.getContext().getUri().getBaseUri(), realm.getName()));
 
