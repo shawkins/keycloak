@@ -480,7 +480,8 @@ public class LDAPStorageProvider implements UserStorageProvider,
                 .skip(firstResult)
                 .limit(maxResults)
                 // do no force the import and return the current existing user if available
-                .map(ldapUser -> importUserFromLDAP(session, realm, ldapUser, ImportType.NOT_FORCED_RETURN_EXISTING));
+                .map(ldapUser -> importUserFromLDAP(session, realm, ldapUser, ImportType.NOT_FORCED_RETURN_EXISTING))
+                .filter(Objects::nonNull);
     }
 
     private Stream<LDAPObject> loadUsersByUniqueAttributeChunk(RealmModel realm, String uidName, Collection<String> uids) {
@@ -502,7 +503,8 @@ public class LDAPStorageProvider implements UserStorageProvider,
                 .skip(firstResult)
                 .limit(maxResults)
                 // do no force the import and return the current existing user if available
-                .map(ldapUser -> importUserFromLDAP(session, realm, ldapUser, ImportType.NOT_FORCED_RETURN_EXISTING));
+                .map(ldapUser -> importUserFromLDAP(session, realm, ldapUser, ImportType.NOT_FORCED_RETURN_EXISTING))
+                .filter(Objects::nonNull);
     }
 
     private Condition createSearchCondition(LDAPQueryConditionsBuilder conditionsBuilder, String name, boolean equals, String value) {
@@ -716,8 +718,6 @@ public class LDAPStorageProvider implements UserStorageProvider,
     };
 
     protected UserModel importUserFromLDAP(KeycloakSession session, RealmModel realm, LDAPObject ldapUser, ImportType importType) {
-        String ldapUsername = LDAPUtils.getUsername(ldapUser, ldapIdentityStore.getConfig());
-        LDAPUtils.checkUuid(ldapUser, ldapIdentityStore.getConfig());
         if (importType == null) {
             importType = ImportType.FORCED;
         }
@@ -726,6 +726,9 @@ public class LDAPStorageProvider implements UserStorageProvider,
         UserModel existingLocalUser = null;
         final UserProvider userProvider = UserStoragePrivateUtil.userLocalStorage(session);
         try {
+            String ldapUsername = LDAPUtils.getUsername(ldapUser, ldapIdentityStore.getConfig());
+            LDAPUtils.checkUuid(ldapUser, ldapIdentityStore.getConfig());
+
             if (model.isImportEnabled()) {
                 // Search if there is already an existing user, which means the username might have changed in LDAP without Keycloak knowing about it
                 existingLocalUser = userProvider.searchForUserByUserAttributeStream(realm, LDAPConstants.LDAP_ID, ldapUser.getUuid())
@@ -752,9 +755,13 @@ public class LDAPStorageProvider implements UserStorageProvider,
                 imported = adapter;
             }
             doImportUser(realm, imported, ldapUser);
-        } catch (ModelDuplicateException e) {
-            logger.warnf(e, "Duplicated user importing from LDAP. LDAP Entry DN: [%s], LDAP_ID: [%s]", ldapUser.getDn(), ldapUser.getUuid());
+        } catch (ModelException e) {
             if (importType != ImportType.FORCED && existingLocalUser == null) {
+                if (e instanceof ModelDuplicateException) {
+                    logger.warnf(e, "Duplicated user importing from LDAP. LDAP Entry DN: [%s], LDAP_ID: [%s]", ldapUser.getDn(), ldapUser.getUuid());
+                } else {
+                    logger.warnf(e, "Failed to import user from LDAP. LDAP Entry DN: [%s], LDAP_ID: [%s]", ldapUser.getDn(), ldapUser.getUuid());
+                }
                 // try to continue if import was not forced, delete created db user if necessary
                 if (model.isImportEnabled() && imported != null) {
                     userProvider.removeUser(realm, imported);
@@ -1135,7 +1142,13 @@ public class LDAPStorageProvider implements UserStorageProvider,
     }
 
     private Predicate<LDAPObject> filterLocalUsers(RealmModel realm) {
-        return ldapObject -> UserStoragePrivateUtil.userLocalStorage(session).getUserByUsername(realm, LDAPUtils.getUsername(ldapObject, LDAPStorageProvider.this.ldapIdentityStore.getConfig())) == null;
+        return ldapObject -> {
+            try {
+                return UserStoragePrivateUtil.userLocalStorage(session).getUserByUsername(realm, LDAPUtils.getUsername(ldapObject, LDAPStorageProvider.this.ldapIdentityStore.getConfig())) == null;
+            } catch (ModelException e) {
+                return true;
+            }
+        };
     }
 
     /**

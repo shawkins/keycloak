@@ -373,7 +373,13 @@ public class UserAdapter implements UserModel, JpaModel<UserEntity> {
             email = null;
         }
         email = KeycloakModelUtils.toLowerCaseSafe(email);
+        if (Objects.equals(user.getEmail(), email)) {
+            return;
+        }
         user.setEmail(email, realm.isDuplicateEmailsAllowed());
+        if (!EntityManagers.isBatchMode()) {
+            em.flush();
+        }
     }
 
     @Override

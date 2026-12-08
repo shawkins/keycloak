@@ -137,14 +137,27 @@ public interface KeycloakSession extends AutoCloseable {
     Map<String, Object> getAttributes();
 
     /**
-     * Returns whether this session is currently in read-only mode.
+     * Returns whether this session is currently executing in read-only mode.
+     *
+     * @return {@code true} if read-only mode is active, {@code false} otherwise
      */
     boolean isReadOnly();
 
     /**
-     * Executes the given supplier in read-only mode. The read-only flag is set before invoking the
-     * supplier and restored after the supplier returns. If the supplier returns a Stream, the flag
-     * remains active until the stream is closed, making it safe for lazily consumed streams.
+     * Executes the given supplier in read-only mode. This is an optimization hint for read-heavy
+     * operations that suppresses automatic entity manager query flushes (setting {@code FlushModeType.COMMIT}).
+     * <p>
+     * Note that this does not enforce a database-level read-only transaction or prevent entity mutations.
+     * However, because automatic flushes are suppressed during queries, queries executed while read-only
+     * mode is active will not reflect dirty in-memory entity changes unless those changes are explicitly flushed.
+     * <p>
+     * The read-only flag is set before invoking the supplier and restored after the supplier returns.
+     * If the supplier returns a {@link Stream}, the flag remains active until the stream is closed,
+     * making it safe for lazily consumed streams.
+     *
+     * @param <T> the type of result supplied
+     * @param supplier the supplier to execute in read-only mode
+     * @return the result returned by the supplier
      */
     <T> T runAsReadOnly(Supplier<T> supplier);
 
