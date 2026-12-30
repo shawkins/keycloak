@@ -266,6 +266,24 @@ public class ClientPolicyAutoConfigureV2Test extends AbstractClientApiV2Test {
     }
 
     /**
+     * A client created through Admin API v2 passes validation under full-scope-disabled when
+     * auto-configuration is disabled because v2 defaults full scope to disabled.
+     */
+    @Test
+    public void createClientUnderFullScopeDisabledWithoutAutoConfigure() throws Exception {
+        FullScopeDisabledExecutor.Configuration config = new FullScopeDisabledExecutor.Configuration();
+        config.setAutoConfigure(false);
+        setupPolicy(executor(FullScopeDisabledExecutorFactory.PROVIDER_ID, config));
+
+        try (var response = getClientsApi().createClient(createClientRep())) {
+            assertStatus(response, 201);
+        }
+
+        org.keycloak.representations.idm.ClientRepresentation client = getClientViaClassicApi();
+        assertFalse(client.isFullScopeAllowed());
+    }
+
+    /**
      * A client with intentionally empty web origins keeps them empty under a policy-changing
      * update: the classic client update would derive origins from the redirect uris.
      */
@@ -551,6 +569,64 @@ public class ClientPolicyAutoConfigureV2Test extends AbstractClientApiV2Test {
         assertEquals("keep-value", client.getAttributes().get("keep.attr"));
         assertEquals(browserFlowId, client.getAuthenticationFlowBindingOverrides().get("browser"));
         assertNull(client.getAuthenticationFlowBindingOverrides().get("direct_grant"));
+    }
+
+    /**
+     * An existing client with implicit and direct access grants enabled has those grants disabled
+     * by policies even when the update payload omits loginFlows (represented as null).
+     */
+    @Test
+    public void disablesGrantsWhenUpdateOmitsLoginFlows() throws Exception {
+        seedClientViaClassicApi(null, seed -> {
+            seed.setImplicitFlowEnabled(true);
+            seed.setDirectAccessGrantsEnabled(true);
+        });
+
+        org.keycloak.representations.idm.ClientRepresentation seeded = getClientViaClassicApi();
+        assertTrue(seeded.isImplicitFlowEnabled());
+        assertTrue(seeded.isDirectAccessGrantsEnabled());
+
+        setupPolicy(rejectImplicitGrantExecutor(), rejectRopcGrantExecutor());
+
+        OIDCClientRepresentation rep = new OIDCClientRepresentation();
+        rep.setClientId(CLIENT_ID);
+        rep.setEnabled(true);
+        rep.setRedirectUris(Set.of("http://localhost/callback"));
+        rep.setLoginFlows(null);
+        rep.setDescription("Updated with null loginFlows");
+
+        try (var response = getClientsApi().client(CLIENT_ID).createOrUpdateClient(rep)) {
+            assertStatus(response, 200);
+        }
+
+        org.keycloak.representations.idm.ClientRepresentation client = getClientViaClassicApi();
+        assertEquals("Updated with null loginFlows", client.getDescription());
+        assertFalse(client.isImplicitFlowEnabled());
+        assertFalse(client.isDirectAccessGrantsEnabled());
+    }
+
+    /**
+     * An executor that only sets defaultClientScopes preserves existing optionalClientScopes
+     * instead of clearing them.
+     */
+    @Test
+    public void policyMutatingOnlyDefaultScopesPreservesOptionalScopes() throws Exception {
+        seedClientViaClassicApi(null, seed -> {
+            seed.setDefaultClientScopes(List.of("profile"));
+            seed.setOptionalClientScopes(List.of("phone", "address"));
+        });
+
+        setupPolicy(customMutatingExecutor(CustomClientRepresentationMutatingExecutor.MODE_MUTATE_DEFAULT_SCOPES_ONLY));
+
+        OIDCClientRepresentation rep = createClientRep();
+        rep.setDescription("Updated via PUT");
+        try (var response = getClientsApi().client(CLIENT_ID).createOrUpdateClient(rep)) {
+            assertStatus(response, 200);
+        }
+
+        org.keycloak.representations.idm.ClientRepresentation client = getClientViaClassicApi();
+        assertEquals(List.of("email"), client.getDefaultClientScopes());
+        assertTrue(client.getOptionalClientScopes().containsAll(List.of("phone", "address")));
     }
 
     private String getFlowId(String alias) {

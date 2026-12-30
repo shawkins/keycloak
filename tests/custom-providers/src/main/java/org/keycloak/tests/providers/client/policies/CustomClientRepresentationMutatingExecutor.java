@@ -29,6 +29,7 @@ public class CustomClientRepresentationMutatingExecutor implements
     public static final String PROVIDER_ID = "custom-client-rep-mutating-executor";
     public static final String MODE_MUTATE_FIELDS = "mutate-fields";
     public static final String MODE_NULL_OMISSION = "null-omission";
+    public static final String MODE_MUTATE_DEFAULT_SCOPES_ONLY = "mutate-default-scopes-only";
 
     private final KeycloakSession session;
     private Configuration configuration;
@@ -159,6 +160,8 @@ public class CustomClientRepresentationMutatingExecutor implements
             Map<String, String> flowOverrides = new HashMap<>();
             flowOverrides.put("direct_grant", null);
             rep.setAuthenticationFlowBindingOverrides(flowOverrides);
+        } else if (MODE_MUTATE_DEFAULT_SCOPES_ONLY.equals(configuration.getMode())) {
+            rep.setDefaultClientScopes(new ArrayList<>(List.of("email")));
         }
     }
 

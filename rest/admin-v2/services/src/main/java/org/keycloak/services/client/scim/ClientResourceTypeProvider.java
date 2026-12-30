@@ -202,6 +202,15 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
         }
         validator.validate(client, context, Default.class);
         var proposedRepresentation = getProposedOldRepresentation(realm, client, schema);
+        if (create) {
+            proposedRepresentation.setFullScopeAllowed(false);
+        }
+        if (!create && client instanceof OIDCClientRepresentation oidc && oidc.getLoginFlows() == null) {
+            proposedRepresentation.setStandardFlowEnabled(model.isStandardFlowEnabled());
+            proposedRepresentation.setImplicitFlowEnabled(model.isImplicitFlowEnabled());
+            proposedRepresentation.setDirectAccessGrantsEnabled(model.isDirectAccessGrantsEnabled());
+            proposedRepresentation.setServiceAccountsEnabled(model.isServiceAccountsEnabled());
+        }
         if (client instanceof SAMLClientRepresentation samlClient) {
             proposedRepresentation.setStandardFlowEnabled(null);
             proposedRepresentation.setFrontchannelLogout(samlClient.getFrontChannelLogout());
@@ -596,7 +605,7 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
         }
         if (!Objects.equals(before.getDefaultClientScopes(), after.getDefaultClientScopes())
                 || !Objects.equals(before.getOptionalClientScopes(), after.getOptionalClientScopes())) {
-            RepresentationToModel.updateClientScopes(after, model);
+            applyClientScopes(after, model);
         }
         if (!Objects.equals(before.getProtocolMappers(), after.getProtocolMappers()) && after.getProtocolMappers() != null) {
             RepresentationToModel.updateClientProtocolMappers(after, model);
@@ -608,6 +617,21 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
             applyRegisteredNodes(after.getRegisteredNodes(), model);
         }
         applyChangedAttributes(before.getAttributes(), after.getAttributes(), model);
+    }
+
+    private void applyClientScopes(ClientRepresentation after, ClientModel model) {
+        ClientRepresentation scopesRep = new ClientRepresentation();
+        if (after.getDefaultClientScopes() != null) {
+            scopesRep.setDefaultClientScopes(after.getDefaultClientScopes());
+        } else {
+            scopesRep.setDefaultClientScopes(new ArrayList<>(model.getClientScopes(true).keySet()));
+        }
+        if (after.getOptionalClientScopes() != null) {
+            scopesRep.setOptionalClientScopes(after.getOptionalClientScopes());
+        } else {
+            scopesRep.setOptionalClientScopes(new ArrayList<>(model.getClientScopes(false).keySet()));
+        }
+        RepresentationToModel.updateClientScopes(scopesRep, model);
     }
 
     private void applyAuthenticationFlowBindingOverrides(Map<String, String> overrides, ClientModel model) {
