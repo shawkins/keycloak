@@ -118,6 +118,7 @@ public final class OIDCClientModelSchema extends BaseClientModelSchema<OIDCClien
             model.setStandardFlowEnabled(flows.contains(OIDCClientRepresentation.Flow.STANDARD));
             model.setImplicitFlowEnabled(flows.contains(OIDCClientRepresentation.Flow.IMPLICIT));
             model.setDirectAccessGrantsEnabled(flows.contains(OIDCClientRepresentation.Flow.DIRECT_GRANT));
+            model.setServiceAccountsEnabled(flows.contains(OIDCClientRepresentation.Flow.SERVICE_ACCOUNT));
         }
     }
 

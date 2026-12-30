@@ -37,6 +37,7 @@ import org.keycloak.models.jpa.entities.ClientEntity;
 import org.keycloak.models.jpa.entities.RoleEntity;
 import org.keycloak.models.utils.KeycloakModelUtils;
 import org.keycloak.models.utils.ModelToRepresentation;
+import org.keycloak.models.utils.RepresentationToModel;
 import org.keycloak.models.utils.StripSecretsUtilsV2;
 import org.keycloak.protocol.LoginProtocol;
 import org.keycloak.protocol.LoginProtocolFactory;
@@ -78,6 +79,7 @@ import org.keycloak.services.resources.admin.AdminRoot;
 import org.keycloak.services.resources.admin.fgap.AdminPermissionEvaluator;
 import org.keycloak.services.resources.admin.fgap.AdminPermissions;
 import org.keycloak.services.roles.RoleService;
+import org.keycloak.util.JsonSerialization;
 import org.keycloak.validation.ValidationUtil;
 import org.keycloak.validation.jakarta.HibernateValidatorProvider;
 import org.keycloak.validation.jakarta.JakartaValidatorProvider;
@@ -204,7 +206,7 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
             proposedRepresentation.setStandardFlowEnabled(null);
             proposedRepresentation.setFrontchannelLogout(samlClient.getFrontChannelLogout());
         }
-        proposedRepresentation.startRecording();
+        ClientRepresentation before = JsonSerialization.mapper.convertValue(proposedRepresentation, ClientRepresentation.class);
 
         try {
             if (create) {
@@ -224,11 +226,11 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
                 setupClientDefaults(client, model, proposedRepresentation);
             }
             try {
-                applyPolicyChanges(proposedRepresentation, model);
+                applyPolicyChanges(before, proposedRepresentation, model);
             } catch (ClientTypeException e) {
                 // a policy write conflicting with a client type constraint is rejected, like the
                 // classic Admin REST API maps ClientTypeException to a bad request
-                throw new ServiceException(e.getMessage(), Response.Status.BAD_REQUEST);
+                throw new ProblemException(ProblemType.VALIDATION_FAILED, e.getMessage());
             }
 
             // Validate the fully populated model
@@ -466,75 +468,179 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
     /**
      * Creates a temporary client to convert BaseClientRepresentation to ClientRepresentation.
      * Required because client policy contexts expect ClientRepresentation (v1), but there's no
-     * direct converter from BaseClientRepresentation (v2 API). The returned representation records
-     * the writes client policy executors make, so that they can be applied to the stored client.
+     * direct converter from BaseClientRepresentation (v2 API).
      * <p>
      * For more details, see the <a href="https://github.com/keycloak/keycloak/issues/47576">keycloak#47576</a>.
      */
-    private RecordingClientRepresentation getProposedOldRepresentation(RealmModel realm, BaseClientRepresentation client, BaseClientModelSchema schema) {
+    private ClientRepresentation getProposedOldRepresentation(RealmModel realm, BaseClientRepresentation client, BaseClientModelSchema schema) {
         String clientId = client.getClientId();
         SimpleClientModel tempModel = new SimpleClientModel("", realm);
         schema.populate(tempModel, client);
         var proposedRepresentation = ModelToRepresentation.toRepresentation(tempModel, session);
         proposedRepresentation.setClientId(clientId);
         proposedRepresentation.setId(null);
-        return RecordingClientRepresentation.copyOf(proposedRepresentation);
+        // Clear fields that are not part of the v2 representation so ModelToRepresentation defaults
+        // (e.g. false / 0 / empty collections) do not mask executor writes or misrepresent omitted fields
+        proposedRepresentation.setFullScopeAllowed(null);
+        proposedRepresentation.setConsentRequired(null);
+        proposedRepresentation.setAlwaysDisplayInConsole(null);
+        proposedRepresentation.setBearerOnly(null);
+        proposedRepresentation.setNotBefore(null);
+        proposedRepresentation.setNodeReRegistrationTimeout(null);
+        proposedRepresentation.setDefaultClientScopes(null);
+        proposedRepresentation.setOptionalClientScopes(null);
+        proposedRepresentation.setProtocolMappers(null);
+        proposedRepresentation.setAuthenticationFlowBindingOverrides(null);
+        proposedRepresentation.setRegisteredNodes(null);
+        if (client.getRedirectUris() == null) {
+            proposedRepresentation.setRedirectUris(null);
+        }
+        if (client instanceof OIDCClientRepresentation oidc) {
+            if (oidc.getAuth() == null) {
+                proposedRepresentation.setClientAuthenticatorType(null);
+            }
+            if (oidc.getWebOrigins() == null) {
+                proposedRepresentation.setWebOrigins(null);
+            }
+        } else {
+            proposedRepresentation.setServiceAccountsEnabled(null);
+        }
+        return proposedRepresentation;
     }
 
     /**
      * Applies to the model the changes client policy executors made on the proposed
-     * representation, and nothing else. The guaranteed scope is the writes every executor shipped
-     * with Keycloak makes when auto-configuring a client: non-null writes of a field, and
-     * attribute puts. A written field with a non-null final value wins over the v2 payload, and a
-     * changed or added attribute is set, while the computed realm_client attribute is excluded,
-     * like the classic client update excludes it (RepresentationToModel.updateClientProperties).
-     * Writes beyond that scope are not guaranteed: none of the shipped executors sets a field to
-     * null, removes an attribute or mutates a collection in place, and supporting such writes
-     * belongs to #47576. The model update and the events are left to the existing code in
-     * onCreateOrUpdate, so they fire once. Every write is recorded, including writes of a value
-     * the representation already has: the temporary representation is built from the v2 payload
-     * alone, so a value that is unchanged for the representation may still differ from what the
-     * stored client has.
+     * representation, detected via a diff against the pre-event snapshot.
+     * <p>
+     * In accordance with Keycloak client policy executor behavior across Admin API v1 and v2,
+     * only non-null field writes and attribute additions/changes made by executors are persisted
+     * (a {@code null} value indicates omitting an override rather than resetting the field).
+     * The computed {@code realm_client} attribute is excluded, matching classic client updates.
+     * The model update and event publishing are left to the caller in {@code onCreateOrUpdate},
+     * so they fire once.
+     * <p>
+     * Note: Client policies are triggered with classic {@link ClientRepresentation} objects
+     * as a stopgap until <a href="https://github.com/keycloak/keycloak/issues/47576">keycloak#47576</a>
+     * decouples client policies from representation DTOs.
      */
-    private void applyPolicyChanges(RecordingClientRepresentation rep, ClientModel model) {
-        if (rep.isTouched(RecordingClientRepresentation.FULL_SCOPE_ALLOWED) && rep.isFullScopeAllowed() != null) {
-            model.setFullScopeAllowed(rep.isFullScopeAllowed());
+    private void applyPolicyChanges(ClientRepresentation before, ClientRepresentation after, ClientModel model) {
+        if (!Objects.equals(before.getName(), after.getName()) && after.getName() != null) {
+            model.setName(after.getName());
         }
-        if (rep.isTouched(RecordingClientRepresentation.CONSENT_REQUIRED) && rep.isConsentRequired() != null) {
-            model.setConsentRequired(rep.isConsentRequired());
+        if (!Objects.equals(before.getDescription(), after.getDescription()) && after.getDescription() != null) {
+            model.setDescription(after.getDescription());
         }
-        if (rep.isTouched(RecordingClientRepresentation.STANDARD_FLOW_ENABLED) && rep.isStandardFlowEnabled() != null) {
-            model.setStandardFlowEnabled(rep.isStandardFlowEnabled());
+        if (!Objects.equals(before.getRootUrl(), after.getRootUrl()) && after.getRootUrl() != null) {
+            model.setRootUrl(after.getRootUrl());
         }
-        if (rep.isTouched(RecordingClientRepresentation.IMPLICIT_FLOW_ENABLED) && rep.isImplicitFlowEnabled() != null) {
-            model.setImplicitFlowEnabled(rep.isImplicitFlowEnabled());
+        if (!Objects.equals(before.getAdminUrl(), after.getAdminUrl()) && after.getAdminUrl() != null) {
+            model.setManagementUrl(after.getAdminUrl());
         }
-        if (rep.isTouched(RecordingClientRepresentation.DIRECT_ACCESS_GRANTS_ENABLED) && rep.isDirectAccessGrantsEnabled() != null) {
-            model.setDirectAccessGrantsEnabled(rep.isDirectAccessGrantsEnabled());
+        if (!Objects.equals(before.getBaseUrl(), after.getBaseUrl()) && after.getBaseUrl() != null) {
+            model.setBaseUrl(after.getBaseUrl());
         }
-        if (rep.isTouched(RecordingClientRepresentation.FRONTCHANNEL_LOGOUT) && rep.isFrontchannelLogout() != null) {
-            model.setFrontchannelLogout(rep.isFrontchannelLogout());
+        if (!Objects.equals(before.isEnabled(), after.isEnabled()) && after.isEnabled() != null) {
+            model.setEnabled(after.isEnabled());
         }
-        if (rep.isTouched(RecordingClientRepresentation.CLIENT_AUTHENTICATOR_TYPE) && rep.getClientAuthenticatorType() != null) {
-            model.setClientAuthenticatorType(rep.getClientAuthenticatorType());
+        if (!Objects.equals(before.isAlwaysDisplayInConsole(), after.isAlwaysDisplayInConsole()) && after.isAlwaysDisplayInConsole() != null) {
+            model.setAlwaysDisplayInConsole(after.isAlwaysDisplayInConsole());
         }
-        if (rep.isTouched(RecordingClientRepresentation.REDIRECT_URIS) && rep.getRedirectUris() != null) {
+        if (!Objects.equals(before.isBearerOnly(), after.isBearerOnly()) && after.isBearerOnly() != null) {
+            model.setBearerOnly(after.isBearerOnly());
+        }
+        if (!Objects.equals(before.isPublicClient(), after.isPublicClient()) && after.isPublicClient() != null) {
+            model.setPublicClient(after.isPublicClient());
+        }
+        if (!Objects.equals(before.getNotBefore(), after.getNotBefore()) && after.getNotBefore() != null) {
+            model.setNotBefore(after.getNotBefore());
+        }
+        if (!Objects.equals(before.getNodeReRegistrationTimeout(), after.getNodeReRegistrationTimeout()) && after.getNodeReRegistrationTimeout() != null) {
+            model.setNodeReRegistrationTimeout(after.getNodeReRegistrationTimeout());
+        }
+        if (!Objects.equals(before.isFullScopeAllowed(), after.isFullScopeAllowed()) && after.isFullScopeAllowed() != null) {
+            model.setFullScopeAllowed(after.isFullScopeAllowed());
+        }
+        if (!Objects.equals(before.isConsentRequired(), after.isConsentRequired()) && after.isConsentRequired() != null) {
+            model.setConsentRequired(after.isConsentRequired());
+        }
+        if (!Objects.equals(before.isStandardFlowEnabled(), after.isStandardFlowEnabled()) && after.isStandardFlowEnabled() != null) {
+            model.setStandardFlowEnabled(after.isStandardFlowEnabled());
+        }
+        if (!Objects.equals(before.isImplicitFlowEnabled(), after.isImplicitFlowEnabled()) && after.isImplicitFlowEnabled() != null) {
+            model.setImplicitFlowEnabled(after.isImplicitFlowEnabled());
+        }
+        if (!Objects.equals(before.isDirectAccessGrantsEnabled(), after.isDirectAccessGrantsEnabled()) && after.isDirectAccessGrantsEnabled() != null) {
+            model.setDirectAccessGrantsEnabled(after.isDirectAccessGrantsEnabled());
+        }
+        if (!Objects.equals(before.isFrontchannelLogout(), after.isFrontchannelLogout()) && after.isFrontchannelLogout() != null) {
+            model.setFrontchannelLogout(after.isFrontchannelLogout());
+        }
+        if (!Objects.equals(before.isServiceAccountsEnabled(), after.isServiceAccountsEnabled()) && after.isServiceAccountsEnabled() != null) {
+            model.setServiceAccountsEnabled(after.isServiceAccountsEnabled());
+            ClientManager.updateClientServiceAccount(session, model, after.isServiceAccountsEnabled());
+        }
+        if (!Objects.equals(before.getClientAuthenticatorType(), after.getClientAuthenticatorType()) && after.getClientAuthenticatorType() != null) {
+            model.setClientAuthenticatorType(after.getClientAuthenticatorType());
+        }
+        if (!Objects.equals(before.getRedirectUris(), after.getRedirectUris()) && after.getRedirectUris() != null) {
             // like the classic client update, null and blank redirect uris are filtered out
             // (RepresentationToModel.filterEmptyValues)
-            model.setRedirectUris(rep.getRedirectUris().stream()
+            model.setRedirectUris(after.getRedirectUris().stream()
                     .filter(uri -> uri != null && !uri.isBlank())
                     .collect(Collectors.toSet()));
         }
-        applyChangedAttributes(rep, model);
+        if (!Objects.equals(before.getWebOrigins(), after.getWebOrigins()) && after.getWebOrigins() != null) {
+            model.setWebOrigins(after.getWebOrigins().stream()
+                    .filter(origin -> origin != null && !origin.isBlank())
+                    .collect(Collectors.toSet()));
+        }
+        if (!Objects.equals(before.getDefaultClientScopes(), after.getDefaultClientScopes())
+                || !Objects.equals(before.getOptionalClientScopes(), after.getOptionalClientScopes())) {
+            RepresentationToModel.updateClientScopes(after, model);
+        }
+        if (!Objects.equals(before.getProtocolMappers(), after.getProtocolMappers()) && after.getProtocolMappers() != null) {
+            RepresentationToModel.updateClientProtocolMappers(after, model);
+        }
+        if (!Objects.equals(before.getAuthenticationFlowBindingOverrides(), after.getAuthenticationFlowBindingOverrides()) && after.getAuthenticationFlowBindingOverrides() != null) {
+            applyAuthenticationFlowBindingOverrides(after.getAuthenticationFlowBindingOverrides(), model);
+        }
+        if (!Objects.equals(before.getRegisteredNodes(), after.getRegisteredNodes()) && after.getRegisteredNodes() != null) {
+            applyRegisteredNodes(after.getRegisteredNodes(), model);
+        }
+        applyChangedAttributes(before.getAttributes(), after.getAttributes(), model);
     }
 
-    private void applyChangedAttributes(RecordingClientRepresentation rep, ClientModel model) {
-        Map<String, String> attributes = rep.getAttributes();
-        if (attributes == null) {
+    private void applyAuthenticationFlowBindingOverrides(Map<String, String> overrides, ClientModel model) {
+        if (overrides == null) {
             return;
         }
-        Map<String, String> attributesBeforeEvent = rep.attributesBeforeEvent();
-        for (Map.Entry<String, String> entry : attributes.entrySet()) {
+        for (Map.Entry<String, String> entry : overrides.entrySet()) {
+            if (entry.getValue() == null || entry.getValue().isBlank()) {
+                model.removeAuthenticationFlowBindingOverride(entry.getKey());
+            } else {
+                model.setAuthenticationFlowBindingOverride(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    private void applyRegisteredNodes(Map<String, Integer> nodes, ClientModel model) {
+        if (nodes == null) {
+            return;
+        }
+        for (Map.Entry<String, Integer> entry : nodes.entrySet()) {
+            String nodeKey = entry.getKey();
+            if (nodeKey.startsWith("[") && nodeKey.endsWith("]")) {
+                nodeKey = nodeKey.substring(1, nodeKey.length() - 1);
+            }
+            model.registerNode(nodeKey, entry.getValue());
+        }
+    }
+
+    private void applyChangedAttributes(Map<String, String> before, Map<String, String> after, ClientModel model) {
+        if (after == null) {
+            return;
+        }
+        for (Map.Entry<String, String> entry : after.entrySet()) {
             String key = entry.getKey();
             // the classic client update excludes the computed realm_client attribute
             // (RepresentationToModel.updateClientProperties), and so does applying the executor
@@ -543,8 +649,8 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
                 continue;
             }
             String value = entry.getValue();
-            String valueBeforeEvent = attributesBeforeEvent == null ? null : attributesBeforeEvent.get(key);
-            if (value != null && !Objects.equals(valueBeforeEvent, value)) {
+            String valueBefore = before == null ? null : before.get(key);
+            if (value != null && !Objects.equals(valueBefore, value)) {
                 model.setAttribute(key, value);
             }
         }
@@ -603,7 +709,7 @@ public class ClientResourceTypeProvider extends BaseResourceTypeProvider<ClientM
      * routing through nested JAX-RS resources (which are not suited for in-process service calls).
      */
     protected void handleServiceAccount(ClientModel model, OIDCClientRepresentation rep) {
-        boolean serviceAccountEnabled = rep.getLoginFlows().contains(OIDCClientRepresentation.Flow.SERVICE_ACCOUNT);
+        boolean serviceAccountEnabled = model.isServiceAccountsEnabled();
 
         ClientManager.updateClientServiceAccount(session, model, serviceAccountEnabled);
 

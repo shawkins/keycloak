@@ -85,6 +85,7 @@ import org.keycloak.testframework.remote.runonserver.InjectRunOnServer;
 import org.keycloak.testframework.remote.runonserver.RunOnServerClient;
 import org.keycloak.testframework.server.KeycloakServerConfig;
 import org.keycloak.testframework.server.KeycloakServerConfigBuilder;
+import org.keycloak.tests.providers.client.policies.CustomClientRepresentationMutatingExecutor;
 import org.keycloak.util.JsonSerialization;
 
 import org.junit.jupiter.api.AfterEach;
@@ -481,6 +482,85 @@ public class ClientPolicyAutoConfigureV2Test extends AbstractClientApiV2Test {
         assertSecureResponseTypeChangesStored("Updated via PATCH");
     }
 
+    /**
+     * A custom executor can mutate extended scalar fields, collections, maps, and service account
+     * enablement on a confidential client created or updated through the Admin API v2.
+     */
+    @Test
+    public void customExecutorMutatesExtendedFieldsAndCollections() throws Exception {
+        String browserFlowId = getFlowId("browser");
+        setupPolicy(customMutatingExecutor(CustomClientRepresentationMutatingExecutor.MODE_MUTATE_FIELDS));
+
+        OIDCClientRepresentation rep = createConfidentialClientRep();
+        try (var response = getClientsApi().createClient(rep)) {
+            assertStatus(response, 201);
+        }
+
+        org.keycloak.representations.idm.ClientRepresentation client = getClientViaClassicApi();
+        assertEquals("Policy Name", client.getName());
+        assertEquals("https://policy.example.org", client.getRootUrl());
+        assertEquals("https://policy.example.org/admin", client.getAdminUrl());
+        assertEquals("https://policy.example.org/base", client.getBaseUrl());
+        assertTrue(client.isAlwaysDisplayInConsole());
+        assertEquals(12345, client.getNotBefore());
+        assertEquals(60, client.getNodeReRegistrationTimeout());
+        assertTrue(client.isServiceAccountsEnabled());
+        assertEquals(List.of("https://origin.example.org"), client.getWebOrigins());
+        assertTrue(client.getDefaultClientScopes().contains("email"));
+        assertEquals(List.of("address"), client.getOptionalClientScopes());
+        assertTrue(client.getProtocolMappers().stream().anyMatch(m -> "policy-hardcoded-claim".equals(m.getName())));
+        assertEquals(browserFlowId, client.getAuthenticationFlowBindingOverrides().get("browser"));
+        assertEquals(1000, client.getRegisteredNodes().get("node1.example.org"));
+        assertEquals("custom-value", client.getAttributes().get("custom.policy.attr"));
+
+        String realmName = getRealmName();
+        runOnServer.run(session -> {
+            RealmModel realm = session.realms().getRealmByName(realmName);
+            ClientModel clientModel = realm.getClientByClientId(CLIENT_ID);
+            assertThat(session.users().getServiceAccount(clientModel) != null, is(true));
+        });
+    }
+
+    /**
+     * Setting a field or attribute to null in a custom executor omits an override rather than
+     * clearing an existing value, while setting an authenticationFlowBindingOverrides entry to
+     * null removes that binding override.
+     */
+    @Test
+    public void customExecutorNullValuesOmitOverridesExceptFlowBindings() throws Exception {
+        String browserFlowId = getFlowId("browser");
+        String directGrantFlowId = getFlowId("direct grant");
+        seedClientViaClassicApi(Map.of("keep.attr", "keep-value"), seed -> {
+            seed.setDescription("Existing description");
+            seed.setAuthenticationFlowBindingOverrides(Map.of(
+                    "browser", browserFlowId,
+                    "direct_grant", directGrantFlowId
+            ));
+        });
+
+        setupPolicy(customMutatingExecutor(CustomClientRepresentationMutatingExecutor.MODE_NULL_OMISSION));
+
+        OIDCClientRepresentation rep = createClientRep();
+        rep.setDescription("Existing description");
+        try (var response = getClientsApi().client(CLIENT_ID).createOrUpdateClient(rep)) {
+            assertStatus(response, 200);
+        }
+
+        org.keycloak.representations.idm.ClientRepresentation client = getClientViaClassicApi();
+        assertEquals("Existing description", client.getDescription());
+        assertEquals("keep-value", client.getAttributes().get("keep.attr"));
+        assertEquals(browserFlowId, client.getAuthenticationFlowBindingOverrides().get("browser"));
+        assertNull(client.getAuthenticationFlowBindingOverrides().get("direct_grant"));
+    }
+
+    private String getFlowId(String alias) {
+        return adminClient.realm(getRealmName()).flows().getFlows().stream()
+                .filter(f -> alias.equals(f.getAlias()))
+                .findFirst()
+                .orElseThrow()
+                .getId();
+    }
+
     private void assertSecureResponseTypeChangesStored(String expectedDescription) {
         org.keycloak.representations.idm.ClientRepresentation client = getClientViaClassicApi();
         assertEquals(expectedDescription, client.getDescription());
@@ -608,6 +688,12 @@ public class ClientPolicyAutoConfigureV2Test extends AbstractClientApiV2Test {
         return executor(SecureCibaAuthenticationRequestSigningAlgorithmExecutorFactory.PROVIDER_ID, new SecureCibaAuthenticationRequestSigningAlgorithmExecutor.Configuration());
     }
 
+    private static ClientPolicyExecutorRepresentation customMutatingExecutor(String mode) {
+        CustomClientRepresentationMutatingExecutor.Configuration config = new CustomClientRepresentationMutatingExecutor.Configuration();
+        config.setMode(mode);
+        return executor(CustomClientRepresentationMutatingExecutor.PROVIDER_ID, config);
+    }
+
     private static ClientPolicyExecutorRepresentation executor(String executorProviderId, Object configuration) {
         ClientPolicyExecutorRepresentation executor = new ClientPolicyExecutorRepresentation();
         executor.setExecutorProviderId(executorProviderId);
@@ -715,7 +801,8 @@ public class ClientPolicyAutoConfigureV2Test extends AbstractClientApiV2Test {
     public static class AdminV2Config implements KeycloakServerConfig {
         @Override
         public KeycloakServerConfigBuilder configure(KeycloakServerConfigBuilder config) {
-            return config.features(Profile.Feature.CLIENT_ADMIN_API_V2, Profile.Feature.CLIENT_TYPES);
+            return config.features(Profile.Feature.CLIENT_ADMIN_API_V2, Profile.Feature.CLIENT_TYPES)
+                    .dependency("org.keycloak.tests", "keycloak-tests-custom-providers");
         }
     }
 }
